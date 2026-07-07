@@ -159,6 +159,46 @@ async def get_suite(name: str):
     return _load_json(SUITE_DIR, name)
 
 
+class SaveSuiteBody(BaseModel):
+    suite: Dict[str, Any]
+    name: Optional[str] = None
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_")[:48]
+
+
+@app.post("/api/suites")
+async def save_suite(body: SaveSuiteBody):
+    """Persist ANY suite (generated or hand-edited) to data/suites/<slug>.json so it
+    appears in the Suite dropdown — not coupled to a Self-Improve run."""
+    suite = dict(body.suite or {})
+    if not suite.get("agents"):
+        raise HTTPException(status_code=400, detail="suite has no agents to save")
+    name = (body.name or suite.get("name") or "Suite").strip() or "Suite"
+    suite["name"] = name
+    suite.pop("_lint", None)   # transient generator metadata — not part of the portable suite
+    suite_id = _slug(name)
+    if not suite_id:
+        raise HTTPException(status_code=400, detail="invalid suite name")
+    with open(os.path.join(SUITE_DIR, suite_id + ".json"), "w", encoding="utf-8") as f:
+        json.dump(suite, f, indent=2)
+    return {"ok": True, "suite_id": suite_id, "name": name}
+
+
+@app.delete("/api/suite/{name}")
+async def delete_suite(name: str):
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(status_code=400, detail="invalid name")
+    path = os.path.join(SUITE_DIR, name + ".json")
+    if os.path.commonpath([os.path.abspath(path), os.path.abspath(SUITE_DIR)]) != os.path.abspath(SUITE_DIR):
+        raise HTTPException(status_code=400, detail="invalid name")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="suite not found")
+    os.remove(path)
+    return {"ok": True, "deleted": name}
+
+
 @app.post("/api/validate")
 async def validate(body: ValidateBody):
     """Try to build a session from the given suite/scenario; report errors."""
