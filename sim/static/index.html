@@ -193,7 +193,7 @@
   <h1>🎧 Xubb Agents Simulator</h1>
   <label class="inline">Suite <select id="suiteSel"></select></label>
   <label class="inline">🔑 <input id="apiKey" type="password" placeholder="OpenAI key" style="width:150px" /></label>
-  <button id="saveKeyBtn" title="Save key on the server (.env) so you don't re-paste it">💾 Save</button>
+  <button id="saveKeyBtn" title="Save key on the server (.env) so you don't re-paste it">💾 Save key</button>
   <span id="keyStatus" class="pill" style="font-size:11px">key?</span>
   <button class="primary" id="startBtn">Load ▸</button>
   <span class="spacer"></span>
@@ -752,18 +752,24 @@ function renderAgentsTab(box) {
 
 function renderEditorTab(box) {
   box.innerHTML = '';
-  box.appendChild(el('div', 'subtle', 'Edit the suite JSON (the agents) and Apply to restart the session with your changes. The scenario stays the same.'));
+  box.appendChild(el('div', 'subtle', 'Edit the suite JSON (the agents), Apply to restart the session, or 💾 Save it to the Suite dropdown.'));
   const ta = el('textarea');
   ta.value = window.__suiteJSON || '{}';
   box.appendChild(ta);
-  const bar = el('div'); bar.style.marginTop = '8px'; bar.style.display = 'flex'; bar.style.gap = '8px';
+  const bar = el('div'); bar.style.cssText = 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap';
   const validateBtn = el('button', null, 'Validate'); const applyBtn = el('button', 'primary', 'Apply & restart');
+  const saveBtn = el('button', null, '💾 Save');
   const msg = el('span', 'subtle'); msg.style.alignSelf = 'center';
-  bar.appendChild(validateBtn); bar.appendChild(applyBtn); bar.appendChild(msg);
+  bar.appendChild(validateBtn); bar.appendChild(applyBtn); bar.appendChild(saveBtn); bar.appendChild(msg);
   box.appendChild(bar);
 
   let parsed = null;
   function parse() { try { parsed = JSON.parse(ta.value); return true; } catch(e){ msg.textContent = 'JSON error: ' + e.message; msg.className='err'; return false; } }
+  saveBtn.addEventListener('click', async () => {
+    if (!parse()) return;
+    const r = await saveSuiteToDropdown(parsed, parsed.name || 'Edited suite');
+    if (r) { msg.className = 'subtle'; msg.textContent = 'saved: ' + r.suite_id; }
+  });
 
   validateBtn.addEventListener('click', async () => {
     if (!parse()) return;
@@ -936,6 +942,21 @@ function downloadText(name, text) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+const suiteSlug = (n) => (n || 'suite').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+function cleanSuite(s) { const c = JSON.parse(JSON.stringify(s || {})); delete c._lint; return c; }
+// Persist ANY suite (generated or hand-edited) to the Suite dropdown — no optimization needed.
+async function saveSuiteToDropdown(suite, defaultName) {
+  const name = prompt('Save suite as:', (suite && suite.name) || defaultName || 'My suite');
+  if (name == null || !name.trim()) return null;
+  try {
+    const r = await api('/api/suites', 'POST', { suite: cleanSuite(suite), name: name.trim() });
+    await loadLists();
+    const sel = $('#suiteSel'); if (sel) sel.value = r.suite_id;
+    setMsg('saved "' + r.name + '" → now in the Suite dropdown');
+    return r;
+  } catch (e) { setMsg('save failed: ' + e.message, true); return null; }
+}
+
 /* ---------- Data tab: browse real sessions + generate agents ---------- */
 function renderDataTab(box) {
   box.innerHTML = '';
@@ -1056,10 +1077,13 @@ function renderGenerateTab(box) {
       lint.forEach(f => lb.appendChild(el('div','agent-doc', (f.startsWith('WARNING') ? '⚠ ' : '✓ ') + f)));
       box.appendChild(lb);
     }
-    const bar = el('div'); bar.style.cssText = 'margin-top:10px;display:flex;gap:8px';
+    const bar = el('div'); bar.style.cssText = 'margin-top:10px;display:flex;gap:8px;flex-wrap:wrap';
     const load = el('button','primary','▶ Load this suite'); load.addEventListener('click', startSession);
-    const disc = el('button', null, '✕ Discard'); disc.addEventListener('click', () => { g.suite = null; if (activeTab==='generate') renderInspector(); });
-    bar.appendChild(load); bar.appendChild(disc);
+    const save = el('button', null, '💾 Save to dropdown'); save.addEventListener('click', () => saveSuiteToDropdown(g.suite));
+    const dl = el('button', null, '⬇ JSON'); dl.title = 'Download the suite JSON (to port to the app)';
+    dl.addEventListener('click', () => downloadText(suiteSlug(g.suite.name) + '.json', JSON.stringify(cleanSuite(g.suite), null, 2)));
+    const disc = el('button', null, '✕ Discard'); disc.addEventListener('click', () => { g.suite = null; try { localStorage.removeItem('gen_suite'); } catch(e){} if (activeTab==='generate') renderInspector(); });
+    bar.appendChild(load); bar.appendChild(save); bar.appendChild(dl); bar.appendChild(disc);
     box.appendChild(bar);
   }
 }
@@ -1119,7 +1143,9 @@ async function doGenerate() {
     if (useCtx && state.data.dbSessionId) body.db_session_id = state.data.dbSessionId;
     if (g.summarizer) { body.include_summarizer = true; body.summary_every = g.summaryEvery || 10; }
     const res = await api('/api/generate-suite','POST', body);
-    g.suite = res.suite; setMsg(`generated ${res.suite.agents.length} agents — review, then ▶ Load this suite`);
+    g.suite = res.suite;
+    try { localStorage.setItem('gen_suite', JSON.stringify(res.suite)); } catch(e){}   // survive a page reload
+    setMsg(`generated ${res.suite.agents.length} agents — review, then 💾 Save or ▶ Load`);
   } catch(e){ setMsg(e.message, true); }
   g.generating = false; if (activeTab==='generate') renderInspector();
 }
@@ -1127,6 +1153,7 @@ async function doGenerate() {
 loadLists().then(() => setMsg('ready to load')).catch(e => setMsg(e.message, true));
 refreshKeyStatus();
 ensureModels();
+try { const s = localStorage.getItem('gen_suite'); if (s) state.generate.suite = JSON.parse(s); } catch(e){}   // restore a generated suite across reloads
 </script>
 </body>
 </html>
