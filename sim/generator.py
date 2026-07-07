@@ -23,6 +23,18 @@ try:
 except ImportError:  # pragma: no cover
     AsyncOpenAI = None
 
+# Anti-spam default cooldown (seconds). The framework's own DynamicAgent default is
+# 15; the generator previously undercut it at 8, which gates nothing at ~9s/turn.
+_DEFAULT_COOLDOWN = 20
+
+# trigger_conditions validation (mirrors xubb_agents/core/conditions.py v2.4.0).
+_COND_OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains",
+             "exists", "present", "not_exists", "not_empty", "empty", "mod"}
+_COND_STATE_KEYS = ("var", "fact", "queue", "memory", "meta")
+# Ops that PASS on unset state (so they won't fail-closed-kill an agent gating on
+# state nothing writes yet); positive ops on unset state fail closed.
+_COND_SAFE_UNSET_OPS = {"neq", "not_in", "not_exists", "empty"}
+
 
 _GEN_SYSTEM = """You design agent suites for the xubb_agents real-time conversational-copilot \
 framework. Given a GOAL, output a suite of specialized agents that whisper concise PRIVATE coaching \
@@ -57,9 +69,13 @@ type matches the turn. So EVERY agent MUST be able to fire on a turn_based turn:
 
 Design rules — write GOOD agents from the start:
 1. STRICT ROLE: each prompt defines ONE narrow job and explicitly forbids generic advice.
-2. SILENCE BY DEFAULT: the prompt MUST instruct the model to return has_insight=false UNLESS this \
-agent's specific trigger is present in the MOST RECENT turn. Pure detector/tracker/extractor agents \
-that only emit events or write state must NEVER whisper (has_insight always false).
+2. SILENCE BY DEFAULT (hard gate — this is where suites become spammy): each prompt MUST return \
+has_insight=false UNLESS the agent's SPECIFIC, NAMED trigger is explicitly present in the MOST RECENT \
+turn. Write TWO hard rules into every prompt: (a) each agent targets ONE side — the AUDIENCE (for their \
+questions/objections/signals) OR the user (for the user's own missteps); if the most recent turn is \
+from the OTHER side, return has_insight=false; (b) general engagement, interest, rapport, or a topic \
+merely being relevant is NOT a trigger — require an explicit, on-role signal, and when in doubt stay \
+silent. Pure detector/tracker/extractor agents that only emit events or write state NEVER whisper.
 3. COORDINATION — USE SPARINGLY (this is the #1 source of broken suites): PREFER a single \
 turn_based agent that detects a situation AND whispers about it directly. Only create an event pair \
 when 2+ DISTINCT agents must react to the SAME signal — otherwise a needless emitter→subscriber pair \
@@ -69,6 +85,8 @@ is just a fragile point of failure (LLM event-emission is unreliable). If you DO
 When in doubt, do NOT use coordination; use one turn_based agent.
 4. NO OVERLAP: keep each agent's territory disjoint so two agents never give the same advice.
 5. RELEVANCE: tell each agent to address only the latest turn; keep whispers short.
+6. COOLDOWNS: set trigger_config.cooldown to space out whispers (10-30s; use the higher end for \
+status/tracking/logistics agents that would otherwise repeat the same advice).
 Keep it tight: 3-6 agents unless the goal clearly needs more.
 
 Return ONLY JSON: {"name": "...", "description": "...", "agents": [ \
@@ -88,7 +106,9 @@ def speaker_orientation(user_speaker: Optional[str]) -> str:
         "(the user's own words); every OTHER speaker is the AUDIENCE / counterparty (one or many).\n"
         f"- Each prompt must state this, and design the agent to watch the RIGHT speaker: detect "
         f"questions / objections / buying-signals from the AUDIENCE, and the user's own missteps / "
-        f"over-promises from \"{us}\". Whispers are PRIVATE advice spoken TO the user, never to the audience."
+        f"over-promises from \"{us}\". Whispers are PRIVATE advice spoken TO the user, never to the audience.\n"
+        f"- HARD GATE: react ONLY to the side your role targets. If the most recent turn is from the "
+        f"OTHER side, return has_insight=false. General engagement, interest, or rapport is never a trigger."
     )
 
 
@@ -160,6 +180,7 @@ async def generate_suite(
     user_speaker: Optional[str] = None,
     include_summarizer: bool = False,
     summary_every: int = 10,
+    agent_model: Optional[str] = None,
     generator=None,
 ) -> Dict[str, Any]:
     """Generate a suite for `goal`. Returns a normalized, build-validated suite dict.
@@ -206,6 +227,12 @@ async def generate_suite(
                            if "summar" not in ((a.get("id") or "") + (a.get("name") or "")).lower()]
         suite["agents"].insert(0, _summarizer_agent(summary_every, user_speaker))
         fixes.append(f"injected the rolling-summary agent (writes `summary` every {_clamp_every(summary_every)} turns)")
+    if agent_model:
+        # Runtime model is VISIBLE + PORTABLE (model_config.model), so what you test here
+        # is what runs when you port the suite — not a hidden simulator default.
+        for a in suite["agents"]:
+            a.setdefault("model_config", {})["model"] = agent_model
+        fixes.append(f"set agents to run on `{agent_model}` (model_config.model — ports to prod)")
     suite["_lint"] = fixes
     SimulationSession(suite=suite, scenario={"steps": []}, mode="mock").close()
     return suite
@@ -225,6 +252,58 @@ def _as_mode_list(mode) -> list:
     return []
 
 
+def _rule_state_ref(rule: Dict[str, Any]):
+    """Return (state_key, name) for the ONE state key a condition rule references."""
+    for k in _COND_STATE_KEYS:
+        v = rule.get(k)
+        if isinstance(v, str) and v.strip():
+            return k, v.strip()
+    return None, None
+
+
+def _validate_conditions(agent: Dict[str, Any], agents: list):
+    """G3: keep VALID, safe trigger_conditions instead of blanket-stripping. Returns
+    (cleaned_conditions_or_None, notes). Drops malformed rules and positive-operator
+    rules gating on state nothing in the suite writes (which would fail-closed-kill the
+    agent); keeps `meta` rules (turn_count etc.) and rules whose state another agent
+    plausibly writes. Mirrors xubb_agents/core/conditions.py v2.4.0 semantics."""
+    conds = agent.get("trigger_conditions")
+    if conds is None:
+        return None, []
+    aid = agent.get("id", "?")
+    if not isinstance(conds, dict):
+        return None, [f"{aid}: removed malformed trigger_conditions (not an object)"]
+    notes = []
+    mode = conds.get("mode", "all")
+    if mode not in ("all", "any"):
+        notes.append(f"{aid}: trigger_conditions mode {mode!r} invalid -> 'all'")
+        mode = "all"
+    rules = conds.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return None, notes + [f"{aid}: removed trigger_conditions (no rules)"]
+    # State OTHER agents plausibly write (heuristic: the name appears in their text/config).
+    others = " ".join(((b.get("text") or "") + " " + json.dumps(b.get("trigger_config") or {}))
+                      for b in agents if b is not agent).lower()
+    kept = []
+    for r in rules:
+        if not isinstance(r, dict):
+            notes.append(f"{aid}: dropped a non-object condition rule")
+            continue
+        key, ref = _rule_state_ref(r)
+        op = r.get("op", "eq")
+        if key is None or op not in _COND_OPS:
+            notes.append(f"{aid}: dropped an invalid condition rule (bad key/op)")
+            continue
+        if key == "meta" or op in _COND_SAFE_UNSET_OPS or ref.lower() in others:
+            kept.append(r)
+        else:
+            notes.append(f"{aid}: dropped '{ref}' condition - no agent writes it, so it would "
+                         f"fail-closed (gate in the prompt instead)")
+    if not kept:
+        return None, notes + [f"{aid}: removed trigger_conditions (nothing safely gate-able)"]
+    return {"mode": mode, "rules": kept}, notes
+
+
 def _lint_and_fix(suite: Dict[str, Any]):
     """Repair the firing errors LLMs make, so generated agents actually trigger.
 
@@ -235,12 +314,17 @@ def _lint_and_fix(suite: Dict[str, Any]):
     agents = suite.get("agents", []) or []
     for a in agents:
         tc = a.setdefault("trigger_config", {})
-        # 1. Strip trigger_conditions — the #1 fail-closed cause. A starter suite
-        #    has no guaranteed prior-turn state to gate on; gate in the prompt.
-        if a.pop("trigger_conditions", None):
-            fixes.append(f"{a['id']}: removed trigger_conditions (would fail-closed on unset state — gate in the prompt instead)")
-        if tc.pop("trigger_conditions", None):
-            fixes.append(f"{a['id']}: removed trigger_config.trigger_conditions")
+        # 1. G3: validate trigger_conditions instead of blanket-stripping — keep the
+        #    valid/safe rules (meta gates, or state another agent writes), drop the rest.
+        conds, cnotes = _validate_conditions(a, agents)
+        fixes.extend(cnotes)
+        if conds is not None:
+            a["trigger_conditions"] = conds
+        else:
+            a.pop("trigger_conditions", None)
+        # trigger_config-nested conditions are the wrong location — always strip.
+        if isinstance(tc, dict) and tc.pop("trigger_conditions", None):
+            fixes.append(f"{a['id']}: removed misplaced trigger_config.trigger_conditions")
         # 2. Ensure the agent can fire on a turn_based turn. Pure
         #    keyword/silence/interval agents never fire on the replay; add
         #    'turn_based' so they run and gate via their prompt. Event-only
@@ -270,17 +354,27 @@ def _normalize(suite: Dict[str, Any]) -> Dict[str, Any]:
             suite["agents"] = suite.pop("agents_list")
     suite.setdefault("name", "Generated suite")
     suite.setdefault("description", "")
+    # Defensive: models sometimes return agents as strings / None / non-dicts — drop those.
+    raw = suite.get("agents")
+    agents = [a for a in raw if isinstance(a, dict)] if isinstance(raw, list) else []
+    suite["agents"] = agents
     seen = set()
-    for i, a in enumerate(suite.get("agents", []) or []):
-        aid = (a.get("id") or a.get("name", f"agent-{i}")).lower().replace(" ", "-")[:48]
+    for i, a in enumerate(agents):
+        raw_id = a.get("id") or a.get("name") or f"agent-{i}"
+        aid = str(raw_id).lower().replace(" ", "-")[:48] or f"agent-{i}"
         while aid in seen:
             aid = f"{aid}-{i}"
         seen.add(aid)
         a["id"] = aid
-        a.setdefault("name", aid)
+        if not isinstance(a.get("name"), str) or not a["name"].strip():
+            a["name"] = aid
         a.setdefault("output_format", "default_v2")
-        tc = a.setdefault("trigger_config", {})
+        tc = a.get("trigger_config")
+        if not isinstance(tc, dict):
+            tc = {}
+            a["trigger_config"] = tc
         tc.setdefault("mode", "turn_based")
-        tc.setdefault("cooldown", tc.get("cooldown", 8))
-        a.setdefault("text", "")
+        tc.setdefault("cooldown", _DEFAULT_COOLDOWN)
+        if not isinstance(a.get("text"), str):
+            a["text"] = "" if a.get("text") is None else str(a.get("text"))
     return suite

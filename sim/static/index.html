@@ -263,7 +263,7 @@ const state = {
   models: null, modelDefault: null,
   optimize: { jobId: null, poll: null, job: null, objective: null, defaultObjective: null, model: null },
   // Generation is its OWN concern, independent of the production data.
-  generate: { suite: null, goalDraft: '', generating: false, model: null, summarizer: false, summaryEvery: 10 },
+  generate: { suite: null, goalDraft: '', generating: false, model: null, agentModel: null, summarizer: false, summaryEvery: 10 },
   data: { checked: false, stats: null, sessions: null, search: '', dbScenario: null, dbSessionId: null, dbSessionName: null },
 };
 
@@ -407,6 +407,16 @@ async function ensureModels() {
 function modelOptions(selected) {
   const list = (state.models && state.models.length) ? state.models : [state.modelDefault || 'gpt-4o'];
   const cur = (selected && list.includes(selected)) ? selected : (state.modelDefault && list.includes(state.modelDefault) ? state.modelDefault : list[0]);
+  return list.map(m => `<option value="${esc(m)}"${m === cur ? ' selected' : ''}>${esc(m)}</option>`).join('');
+}
+// Models the AGENTS can run on. The framework sends max_tokens (not max_completion_tokens),
+// which gpt-5.x / o-series reject — so those can't run as agents. Default gpt-4o (follows
+// silence gates far better than the framework default gpt-4o-mini).
+function agentModelOptions(selected) {
+  const all = (state.models && state.models.length) ? state.models : ['gpt-4o', 'gpt-4o-mini'];
+  const pool = all.filter(m => !/^(gpt-[5-9]|o[1-9])/i.test(m));
+  const list = pool.length ? pool : ['gpt-4o', 'gpt-4o-mini'];
+  const cur = (selected && list.includes(selected)) ? selected : (list.includes('gpt-4o') ? 'gpt-4o' : list[0]);
   return list.map(m => `<option value="${esc(m)}"${m === cur ? ' selected' : ''}>${esc(m)}</option>`).join('');
 }
 function formatPrompt(a) {
@@ -991,10 +1001,12 @@ function renderGenerateTab(box) {
   box.appendChild(goal);
   ensureModels();
   const row = el('div','opt-row'); row.style.marginTop='6px';
-  row.innerHTML = `<div><label style="font-size:11px;color:var(--muted)">Model</label><select id="genModel" style="width:100%">${modelOptions(state.generate.model)}</select></div>`;
+  row.innerHTML = `<div><label style="font-size:11px;color:var(--muted)">Generator model</label><select id="genModel" style="width:100%">${modelOptions(state.generate.model)}</select></div>`
+    + `<div><label style="font-size:11px;color:var(--muted)">Agent runtime model</label><select id="genAgentModel" style="width:100%">${agentModelOptions(state.generate.agentModel)}</select></div>`;
   box.appendChild(row);
   $('#genModel').addEventListener('change', e => state.generate.model = e.target.value);
-  box.appendChild(elHtml('div','subtle','Uses the OpenAI key from the header (🔑 + 💾 Save).'));
+  $('#genAgentModel').addEventListener('change', e => state.generate.agentModel = e.target.value);
+  box.appendChild(elHtml('div','subtle','<b>Generator</b> designs the suite; <b>Agent runtime</b> is the model the agents RUN on — written into the suite as <code>model_config.model</code>, so it ports to prod. gpt-5.x is excluded (the framework can\'t run agents on it yet).'));
   // OPTIONAL real-conversation grounding
   const ground = el('div','subtle'); ground.style.margin = '8px 0';
   if (state.data.dbScenario && state.data.dbSessionId) {
@@ -1092,6 +1104,8 @@ async function doGenerate() {
   setMsg('generating agents… (a few seconds)');
   try {
     const body = { goal, api_key: key, model };
+    const agentModel = $('#genAgentModel') ? $('#genAgentModel').value : null;
+    if (agentModel) body.agent_model = agentModel;
     if (useCtx && state.data.dbSessionId) body.db_session_id = state.data.dbSessionId;
     if (g.summarizer) { body.include_summarizer = true; body.summary_every = g.summaryEvery || 10; }
     const res = await api('/api/generate-suite','POST', body);
