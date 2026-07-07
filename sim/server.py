@@ -414,6 +414,7 @@ class GenerateBody(BaseModel):
     use_baseline: bool = True
     include_summarizer: bool = False
     summary_every: int = 10
+    agent_model: Optional[str] = None
 
 
 @app.post("/api/generate-suite")
@@ -444,6 +445,7 @@ async def generate(body: GenerateBody):
             session_context=session_context, baseline_sample=baseline_sample,
             user_speaker=user_speaker,
             include_summarizer=body.include_summarizer, summary_every=body.summary_every,
+            agent_model=body.agent_model,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"generation failed: {e}")

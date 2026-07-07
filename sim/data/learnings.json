@@ -344,6 +344,66 @@
         "avg_delta": 12.0
       },
       "status": "active"
+    },
+    {
+      "id": "tune-agents-according-to-their-observed-",
+      "principle": "Tune agents according to their observed failure mode: expand under-firing agents around explicit user signals while narrowing overactive agents with stricter trigger conditions.",
+      "kind": "structural",
+      "before": "uniform broad prompts",
+      "after": "asymmetric coverage/noise tuning",
+      "scope": [
+        "all"
+      ],
+      "evidence": {
+        "support": 1,
+        "avg_delta": 8.0
+      },
+      "status": "active"
+    },
+    {
+      "id": "when-coordination-is-already-working-imp",
+      "principle": "When coordination is already working, improve quality by tightening agent lanes, latest-turn gates, cooldowns, and overlap suppressions rather than rewiring event flow.",
+      "kind": "structural",
+      "before": "broad overlapping activation",
+      "after": "gated lane-specific activation",
+      "scope": [
+        "all"
+      ],
+      "evidence": {
+        "support": 1,
+        "avg_delta": 16.0
+      },
+      "status": "active"
+    },
+    {
+      "id": "recover-useful-coverage-by-allowing-only",
+      "principle": "Recover useful coverage by allowing only high-threshold, concrete trigger moments; avoid reintroducing vague or generic triggers when widening an agent\u2019s scope.",
+      "kind": "stylistic",
+      "before": "abstract trigger expansion",
+      "after": "concrete high-threshold expansion",
+      "scope": [
+        "all"
+      ],
+      "evidence": {
+        "support": 1,
+        "avg_delta": 4.0
+      },
+      "status": "candidate"
+    },
+    {
+      "id": "require-each-intervention-to-provide-a-p",
+      "principle": "Require each intervention to provide a precise, actionable next behavior and include prematurity guards so advice is not generic, stale, or formulaic.",
+      "kind": "stylistic",
+      "before": "generic confirmation advice",
+      "after": "specific actionable guidance",
+      "scope": [
+        "all"
+      ],
+      "evidence": {
+        "support": 1,
+        "avg_delta": 2.0
+      },
+      "status": "candidate"
     }
   ]
 }
