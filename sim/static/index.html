@@ -950,9 +950,18 @@ function renderDataTab(box) {
   box.appendChild(ex);
 
   if (!d.checked) {
-    d.checked = true;
+    d.checked = true; d.checkFailed = false;
     box.appendChild(el('div','subtle','Checking for production database…'));
-    api('/api/db/available').then(r => { d.available = r.available; d.stats = r.available ? r.stats : null; if (r.available) loadDbSessions(); else if (activeTab==='data') renderInspector(); }).catch(() => { d.available = false; if (activeTab==='data') renderInspector(); });
+    api('/api/db/available')
+      .then(r => { d.available = r.available; d.stats = r.available ? r.stats : null; if (r.available) loadDbSessions(); else if (activeTab==='data') renderInspector(); })
+      .catch(() => { d.checkFailed = true; if (activeTab==='data') renderInspector(); });   // server unreachable ≠ no DB
+    return;
+  }
+  if (d.checkFailed) {
+    box.appendChild(elHtml('div','empty','Couldn\'t reach the server to check for the database (it may have been restarting). '));
+    const retry = el('button', null, '↻ Retry'); retry.style.marginTop = '8px';
+    retry.addEventListener('click', () => { d.checked = false; renderInspector(); });
+    box.appendChild(retry);
     return;
   }
   if (!d.available) {
